@@ -1,70 +1,251 @@
-# Getting Started with Create React App
+# Real-Time Video Authentication System
 
-This project was bootstrapped with [Create React App](https://github.com/facebook/create-react-app).
+> A cryptographic integrity verification system that determines whether dash cam footage submitted as insurance claim evidence is **authentic, partially altered, or fabricated** — using SHA-256 hashing, chunk-based integrity analysis, and a three-tier confidence verdict engine.
 
-## Available Scripts
+[![Live Demo](https://img.shields.io/badge/Live%20Demo-Vercel-black)](https://video-authentication-system.vercel.app)
+![Stack](https://img.shields.io/badge/Stack-React%20%7C%20Supabase%20%7C%20SHA--256%20%7C%20FFmpeg.wasm-blue)
+![Status](https://img.shields.io/badge/Status-Deployed-brightgreen)
 
-In the project directory, you can run:
+---
 
-### `npm start`
+## The Problem
 
-Runs the app in the development mode.\
-Open [http://localhost:3000](http://localhost:3000) to view it in your browser.
+Dash cam footage is increasingly submitted as evidence in insurance claim disputes. However, video files can be trimmed, edited, or substituted entirely — making it difficult to verify whether the footage presented is the original, unmodified recording from the moment of the incident.
 
-The page will reload when you make changes.\
-You may also see any lint errors in the console.
+Traditional file inspection cannot reliably detect subtle edits. A cryptographic approach is needed: one that can mathematically guarantee whether a video has been altered since the moment it was recorded.
 
-### `npm test`
+---
 
-Launches the test runner in the interactive watch mode.\
-See the section about [running tests](https://facebook.github.io/create-react-app/docs/running-tests) for more information.
+## The Solution
 
-### `npm run build`
+This system uses **SHA-256 cryptographic hashing** to create a tamper-evident fingerprint of a video at the moment of recording. When a claim is submitted, the validator recomputes the hash of the evidence footage and compares it against the original stored in the cloud.
 
-Builds the app for production to the `build` folder.\
-It correctly bundles React in production mode and optimizes the build for the best performance.
+Any modification to the video — even a single frame — produces a completely different hash, making full-file tampering mathematically detectable. For partial edits, the system uses **chunk-based slice hashing** to compute a confidence score and classify the degree of tampering.
 
-The build is minified and the filenames include the hashes.\
-Your app is ready to be deployed!
+---
 
-See the section about [deployment](https://facebook.github.io/create-react-app/docs/deployment) for more information.
+## System Architecture
 
-### `npm run eject`
+The application is a single React deployment with two routes serving two independent apps:
 
-**Note: this is a one-way operation. Once you `eject`, you can't go back!**
+```
+/capture    →  Capture App  (recording + hash registration)
+/validator  →  Validator App (evidence verification + verdict)
+```
 
-If you aren't satisfied with the build tool and configuration choices, you can `eject` at any time. This command will remove the single build dependency from your project.
+### Capture App (`/capture`)
+1. User opens the app on a mobile device — simulating a dash cam
+2. Camera is accessed via `navigator.mediaDevices.getUserMedia`
+3. Video is recorded in **WebM** format using `MediaRecorder`
+4. A **UUID session ID** is generated at the start of each recording session
+5. On stop, the video is converted to **MP4 using FFmpeg.wasm** (browser-native, no server)
+6. The MP4 is downloaded with the session ID embedded in the filename: `recording-{sessionId}.mp4`
+7. The **SHA-256 hash** of the full video is computed using the **Web Crypto API** (`crypto.subtle.digest`)
+8. The hash + session ID are stored in Supabase (`video_sessions` table)
+9. Chunk hashes (1MB slices) are also stored in Supabase (`video_hashes` table)
 
-Instead, it will copy all the configuration files and the transitive dependencies (webpack, Babel, ESLint, etc) right into your project so you have full control over them. All of the commands except `eject` will still work, but they will point to the copied scripts so you can tweak them. At this point you're on your own.
+### Validator App (`/validator`)
+1. Assessor opens the validator and uploads the evidence footage
+2. If the filename contains a session ID (`recording-{uuid}.mp4`), it is **auto-extracted** — no manual entry needed
+3. The validator computes the SHA-256 hash of the uploaded file
+4. It retrieves the original hash from Supabase using the session ID
+5. **Three-tier verdict logic** is applied (see below)
 
-You don't have to ever use `eject`. The curated feature set is suitable for small and middle deployments, and you shouldn't feel obligated to use this feature. However we understand that this tool wouldn't be useful if you couldn't customize it when you are ready for it.
+---
 
-## Learn More
+## Three-Tier Verdict Engine
 
-You can learn more in the [Create React App documentation](https://facebook.github.io/create-react-app/docs/getting-started).
+The validator does not produce a simple yes/no answer. It computes a **confidence score** and returns one of three verdicts:
 
-To learn React, check out the [React documentation](https://reactjs.org/).
+```
+Uploaded Video Hash
+        ↓
+┌───────────────────────────────────────────────────────┐
+│  TIER 1 — FULL MATCH                                  │
+│  uploadedHash === session.final_hash                  │
+│  → AUTHENTIC (FULL MATCH) | Confidence: 100%          │
+└───────────────────────────────────────────────────────┘
+        ↓ (if no full match)
+┌───────────────────────────────────────────────────────┐
+│  TIER 2 — CHUNK-BASED PARTIAL MATCH                   │
+│  File sliced into 1MB chunks                          │
+│  Each chunk hashed with SHA-256                       │
+│  Matched against stored chunk hashes in Supabase      │
+│                                                       │
+│  ratio = matched_chunks / total_chunks                │
+│                                                       │
+│  ratio ≥ 0.90  → AUTHENTIC (PARTIAL MATCH)            │
+│  ratio ≥ 0.40  → PARTIAL MATCH (suspicious)           │
+│  ratio < 0.40  → FAKE                                 │
+└───────────────────────────────────────────────────────┘
+        ↓ (if no chunks found)
+┌───────────────────────────────────────────────────────┐
+│  TIER 3 — NO RECORD                                   │
+│  Session ID not found in database                     │
+│  → UNKNOWN SESSION                                    │
+└───────────────────────────────────────────────────────┘
+```
 
-### Code Splitting
+This design handles real-world edge cases:
+- Minor re-encoding or format conversion that changes the full hash but preserves most content → caught by partial match
+- Significant edits (added/removed scenes) → caught as PARTIAL MATCH or FAKE based on how much content was altered
+- Completely substituted footage → FAKE
+- Session ID never registered → UNKNOWN SESSION
 
-This section has moved here: [https://facebook.github.io/create-react-app/docs/code-splitting](https://facebook.github.io/create-react-app/docs/code-splitting)
+---
 
-### Analyzing the Bundle Size
+## Why Cryptographic Verification — Not ML?
 
-This section has moved here: [https://facebook.github.io/create-react-app/docs/analyzing-the-bundle-size](https://facebook.github.io/create-react-app/docs/analyzing-the-bundle-size)
+ML-based video fraud detection is **probabilistic** — it produces confidence scores, can give false positives, and requires labelled training data. For legal insurance evidence, a cryptographic guarantee is stronger and more legally defensible:
 
-### Making a Progressive Web App
+- **Deterministic** — the same video always produces the same hash
+- **Avalanche effect** — a single bit changed produces a completely different hash
+- **One-way** — the hash cannot be reverse-engineered
+- **Collision resistant** — no two different files produce the same hash
 
-This section has moved here: [https://facebook.github.io/create-react-app/docs/making-a-progressive-web-app](https://facebook.github.io/create-react-app/docs/making-a-progressive-web-app)
+The three-tier system combines cryptographic certainty (full match) with heuristic confidence (chunk match ratio) to handle real-world edge cases like transcoding artifacts.
 
-### Advanced Configuration
+---
 
-This section has moved here: [https://facebook.github.io/create-react-app/docs/advanced-configuration](https://facebook.github.io/create-react-app/docs/advanced-configuration)
+## Hashing Implementation
 
-### Deployment
+All hashing is done **browser-native** using the **Web Crypto API** — no external library:
 
-This section has moved here: [https://facebook.github.io/create-react-app/docs/deployment](https://facebook.github.io/create-react-app/docs/deployment)
+```javascript
+// Full file hash
+const buffer = await blob.arrayBuffer();
+const hashBuffer = await crypto.subtle.digest('SHA-256', buffer);
+const hashHex = Array.from(new Uint8Array(hashBuffer))
+  .map(b => b.toString(16).padStart(2, '0'))
+  .join('');
 
-### `npm run build` fails to minify
+// Chunk-based hash (1MB slices)
+async function sliceAndHashFile(file, sliceSize = 1024 * 1024) {
+  const hashes = [];
+  let offset = 0;
+  while (offset < file.size) {
+    const slice = file.slice(offset, offset + sliceSize);
+    hashes.push(await sha256(slice));
+    offset += sliceSize;
+  }
+  return hashes;
+}
+```
 
-This section has moved here: [https://facebook.github.io/create-react-app/docs/troubleshooting#npm-run-build-fails-to-minify](https://facebook.github.io/create-react-app/docs/troubleshooting#npm-run-build-fails-to-minify)
+---
+
+## Session ID — Embedded in Filename
+
+The session ID is a UUID generated at recording time and embedded in the downloaded filename:
+
+```
+recording-550e8400-e29b-41d4-a716-446655440000.mp4
+```
+
+The validator auto-extracts it using a regex:
+```javascript
+const match = filename.match(/recording-([a-f0-9-]{36})/i);
+```
+
+This means the claimant does not need to manually provide a session ID — it travels with the file itself.
+
+---
+
+## Database Schema (Supabase)
+
+**`video_sessions`** — stores the full-file hash per session
+| Column | Type | Description |
+|--------|------|-------------|
+| session_id | UUID | Unique recording session identifier |
+| final_hash | TEXT | SHA-256 hash of the complete video file |
+
+**`video_hashes`** — stores chunk hashes for partial matching
+| Column | Type | Description |
+|--------|------|-------------|
+| session_id | UUID | Foreign key to video_sessions |
+| chunk_index | INT | Position of the 1MB chunk |
+| hash | TEXT | SHA-256 hash of the chunk |
+
+---
+
+## Tech Stack
+
+| Layer | Technology |
+|-------|-----------|
+| Frontend | React (Create React App) |
+| Cryptographic Hashing | Web Crypto API (`crypto.subtle.digest`) |
+| Video Recording | MediaRecorder API (WebM) |
+| Video Conversion | FFmpeg.wasm (WebM → MP4, browser-native) |
+| Database | Supabase (PostgreSQL) |
+| Routing | React Router v6 |
+| Deployment | Vercel |
+
+---
+
+## Live Demo
+
+[https://video-authentication-system.vercel.app](https://video-authentication-system.vercel.app)
+
+**To test:**
+1. Open `/capture` — record a short video, download the MP4
+2. Open `/validator` — upload the same MP4 (session ID auto-detected)
+3. Result: **AUTHENTIC (FULL MATCH) | Confidence: 100%**
+4. Edit the video (trim, add text, etc.) and resubmit
+5. Result: **PARTIAL MATCH or FAKE** depending on extent of edit
+
+---
+
+## Run Locally
+
+```bash
+git clone https://github.com/kmanishgoud/video-authentication-system.git
+cd video-authentication-system
+npm install
+
+# Create .env with your Supabase credentials
+echo "REACT_APP_SUPABASE_URL=your_supabase_url" > .env
+echo "REACT_APP_SUPABASE_ANON_KEY=your_supabase_anon_key" >> .env
+
+npm start
+```
+
+---
+
+## Project Structure
+
+```
+video-authentication-system/
+├── public/
+├── src/
+│   ├── capture/
+│   │   ├── CameraCapture.js    # Recording, FFmpeg conversion, hash upload
+│   │   └── Capture.css
+│   ├── validator/
+│   │   ├── VideoValidator.js   # Three-tier verdict engine
+│   │   └── Validator.css
+│   ├── FileHashUploader.js     # Standalone file hash utility
+│   ├── HashGenerator.js        # SHA-256 text hash demo
+│   ├── supabaseClient.js       # Supabase connection
+│   └── App.js                  # React Router — /capture and /validator
+├── .env
+├── package.json
+└── README.md
+```
+
+---
+
+## Limitations & Future Work
+
+- Hash is computed **client-side** — a production system would sign hashes server-side to prevent client-side manipulation before upload
+- No device authentication on the capture side — a production system would bind session IDs to verified device identities (IMEI, hardware certificate)
+- Currently simulates dash cam with a phone browser — production integration would use dash cam hardware APIs or OBD-II telemetry
+- FFmpeg.wasm conversion can be slow on large files — server-side transcoding would be more robust at scale
+- Chunk size (1MB) is fixed — adaptive chunk sizing based on file size would improve partial match accuracy
+
+---
+
+## Author
+
+**Kamareddy Manish Goud**
+Master 2, Software Engineering and Digital Transformation — ESIGELEC, France
+[github.com/kmanishgoud](https://github.com/kmanishgoud) · [linkedin.com/in/kmanishgoud](https://linkedin.com/in/kmanishgoud)
