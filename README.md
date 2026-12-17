@@ -4,7 +4,25 @@
 
 [![Live Demo](https://img.shields.io/badge/Live%20Demo-Vercel-black)](https://video-authentication-system.vercel.app)
 ![Stack](https://img.shields.io/badge/Stack-React%20%7C%20Supabase%20%7C%20SHA--256%20%7C%20FFmpeg.wasm-blue)
-![Status](https://img.shields.io/badge/Status-Deployed-brightgreen)
+![Status](https://img.shields.io/badge/Status-Fix%20in%20progress-orange)
+
+---
+
+## Status
+
+**Validator:** working. Hashing, 1 MB chunking and the verdict engine are covered by unit tests.
+
+**Capture:** fixed, and verified end to end in Chrome with an automated test (`e2e/`): record, convert to MP4, register, download, validate as AUTHENTIC (FULL MATCH).
+
+**What was wrong, and how it was found.** On reviewing the code, I found that the capture app no longer registered a real fingerprint. When a recording stopped, it stored the placeholder text `generated_hash_here` as the final hash and stored no chunk hashes at all. The validator then behaved exactly as written: no full match, no chunks, so every genuine recording came out as **FAKE**.
+
+The git history shows it was a **regression**. Until January 2026 the capture page hashed each recording and stored the hashes (the database still holds real fingerprints from then). The February rewrite that added MP4 download replaced that code with a placeholder, and nothing caught it because there were no tests. The unit tests and the end to end test added with this fix exist so that this cannot happen silently again.
+
+Fixing it surfaced two more problems:
+
+1. **Hashing the wrong file.** Even real hashing at stop time would have fingerprinted the WebM recording, while the user downloads a different MP4 produced afterwards. The capture app now converts once, hashes that exact MP4 and downloads the same bytes.
+2. **Missing evidence reported as fraud.** A session with no stored fingerprint was judged FAKE. "We cannot verify this file" and "this file was tampered with" are different conclusions, so this case now returns its own verdict, **NOT REGISTERED**.
+3. **MP4 conversion never loaded.** The first end to end run failed with "Cannot find module ...ffmpeg-core.js". The engine was requested from a path that does not exist in that version, and webpack was rewriting FFmpeg.wasm's worker and dynamic imports so they could not load. The library is now served unbundled from `public/ffmpeg/` and loaded at runtime (see the README there), which also removed the build warnings.
 
 ---
 
@@ -34,15 +52,14 @@ The application is a single React deployment with two routes serving two indepen
 ```
 
 ### Capture App (`/capture`)
-1. User opens the app on a mobile device — simulating a dash cam
+1. User opens the app on a mobile device, simulating a dash cam
 2. Camera is accessed via `navigator.mediaDevices.getUserMedia`
-3. Video is recorded in **WebM** format using `MediaRecorder`
-4. A **UUID session ID** is generated at the start of each recording session
-5. On stop, the video is converted to **MP4 using FFmpeg.wasm** (browser-native, no server)
-6. The MP4 is downloaded with the session ID embedded in the filename: `recording-{sessionId}.mp4`
-7. The **SHA-256 hash** of the full video is computed using the **Web Crypto API** (`crypto.subtle.digest`)
-8. The hash + session ID are stored in Supabase (`video_sessions` table)
-9. Chunk hashes (1MB slices) are also stored in Supabase (`video_hashes` table)
+3. A new **UUID session ID** is generated for each recording (`crypto.randomUUID`)
+4. Video is recorded in **WebM** format using `MediaRecorder`
+5. On stop, the video is converted once to **MP4 using FFmpeg.wasm** (browser native, no server)
+6. The **SHA-256 hash of that MP4** is computed with the **Web Crypto API**, along with the hash of every 1 MB chunk
+7. The full hash is stored in `video_sessions` and the chunk hashes in `video_hashes` (Supabase)
+8. Only then is the same MP4 offered for download as `recording-{sessionId}.mp4`. If registration fails, the user is told the file cannot be verified later
 
 ### Validator App (`/validator`)
 1. Assessor opens the validator and uploads the evidence footage
@@ -55,17 +72,29 @@ The application is a single React deployment with two routes serving two indepen
 
 ## Three-Tier Verdict Engine
 
-The validator does not produce a simple yes/no answer. It computes a **confidence score** and returns one of three verdicts:
+The validator does not produce a simple yes/no answer. The logic lives in a pure function, `src/validator/verdict.js`, with a unit test for every branch. Checks run in this order:
 
 ```
 Uploaded Video Hash
         ↓
+┌───────────────────────────────────────────────────────┐
+│  NO SESSION ROW                                       │
+│  Session ID not found in video_sessions               │
+│  → UNKNOWN SESSION                                    │
+└───────────────────────────────────────────────────────┘
+        ↓ (session exists)
 ┌───────────────────────────────────────────────────────┐
 │  TIER 1 — FULL MATCH                                  │
 │  uploadedHash === session.final_hash                  │
 │  → AUTHENTIC (FULL MATCH) | Confidence: 100%          │
 └───────────────────────────────────────────────────────┘
         ↓ (if no full match)
+┌───────────────────────────────────────────────────────┐
+│  NO STORED CHUNKS                                     │
+│  Session exists but no fingerprint was registered     │
+│  → NOT REGISTERED (cannot verify; never "FAKE")       │
+└───────────────────────────────────────────────────────┘
+        ↓ (chunks exist)
 ┌───────────────────────────────────────────────────────┐
 │  TIER 2 — CHUNK-BASED PARTIAL MATCH                   │
 │  File sliced into 1MB chunks                          │
@@ -78,19 +107,16 @@ Uploaded Video Hash
 │  ratio ≥ 0.40  → PARTIAL MATCH (suspicious)           │
 │  ratio < 0.40  → FAKE                                 │
 └───────────────────────────────────────────────────────┘
-        ↓ (if no chunks found)
-┌───────────────────────────────────────────────────────┐
-│  TIER 3 — NO RECORD                                   │
-│  Session ID not found in database                     │
-│  → UNKNOWN SESSION                                    │
-└───────────────────────────────────────────────────────┘
 ```
 
-This design handles real-world edge cases:
-- Minor re-encoding or format conversion that changes the full hash but preserves most content → caught by partial match
-- Significant edits (added/removed scenes) → caught as PARTIAL MATCH or FAKE based on how much content was altered
+How this maps to real cases:
+- Untouched original file → AUTHENTIC (FULL MATCH)
+- Edits that overwrite bytes in place while keeping the file layout → share of untouched chunks decides AUTHENTIC (PARTIAL), PARTIAL MATCH or FAKE
 - Completely substituted footage → FAKE
-- Session ID never registered → UNKNOWN SESSION
+- Session ID never seen → UNKNOWN SESSION
+- Session seen but fingerprint never stored → NOT REGISTERED
+
+What chunk matching does **not** catch: re-encoding or format conversion rewrites the bytes throughout the file, so almost no chunk survives, and a trim or insertion near the start shifts every later chunk boundary. Both look like FAKE even when the content is visually the same. See Limitations.
 
 ---
 
@@ -103,13 +129,13 @@ ML-based video fraud detection is **probabilistic** — it produces confidence s
 - **One-way** — the hash cannot be reverse-engineered
 - **Collision resistant** — no two different files produce the same hash
 
-The three-tier system combines cryptographic certainty (full match) with heuristic confidence (chunk match ratio) to handle real-world edge cases like transcoding artifacts.
+The verdict engine combines cryptographic certainty (full match) with a heuristic confidence score (chunk match ratio) for files that were partly overwritten.
 
 ---
 
 ## Hashing Implementation
 
-All hashing is done **browser-native** using the **Web Crypto API** — no external library:
+All hashing is done **browser native** using the **Web Crypto API**, with no external library. Capture and validator share one implementation, `src/lib/hashing.js`, so a file is always sliced and hashed the same way on both sides:
 
 ```javascript
 // Full file hash
@@ -153,6 +179,8 @@ This means the claimant does not need to manually provide a session ID — it tr
 
 ## Database Schema (Supabase)
 
+Create both tables, constraints and row level security policies by running `supabase/schema.sql` in the Supabase SQL Editor. The anon key may only insert and read: updates and deletes are refused, so a stored fingerprint cannot be rewritten from the browser.
+
 **`video_sessions`** — stores the full-file hash per session
 | Column | Type | Description |
 |--------|------|-------------|
@@ -187,11 +215,11 @@ This means the claimant does not need to manually provide a session ID — it tr
 [https://video-authentication-system.vercel.app](https://video-authentication-system.vercel.app)
 
 **To test:**
-1. Open `/capture` — record a short video, download the MP4
-2. Open `/validator` — upload the same MP4 (session ID auto-detected)
+1. Open `/capture`, record a short video, wait for "Fingerprint registered", then download the MP4
+2. Open `/validator` and upload the same MP4 (session ID auto detected)
 3. Result: **AUTHENTIC (FULL MATCH) | Confidence: 100%**
-4. Edit the video (trim, add text, etc.) and resubmit
-5. Result: **PARTIAL MATCH or FAKE** depending on extent of edit
+4. Edit the video in an editor (trim, add text) and resubmit under the same filename
+5. Result: usually **FAKE**, because an editor re-encodes the file (see Limitations)
 
 ---
 
@@ -218,13 +246,18 @@ video-authentication-system/
 ├── public/
 ├── src/
 │   ├── capture/
-│   │   ├── CameraCapture.js    # Recording, FFmpeg conversion, hash upload
+│   │   ├── CameraCapture.js    # Recording, MP4 conversion, fingerprint registration
 │   │   └── Capture.css
 │   ├── validator/
-│   │   ├── VideoValidator.js   # Three-tier verdict engine
+│   │   ├── VideoValidator.js   # Upload, lookups, display
+│   │   ├── verdict.js          # Pure verdict engine
+│   │   ├── verdict.test.js
 │   │   └── Validator.css
-│   ├── FileHashUploader.js     # Standalone file hash utility
-│   ├── HashGenerator.js        # SHA-256 text hash demo
+│   ├── lib/
+│   │   ├── hashing.js          # Shared SHA-256 and 1 MB chunking
+│   │   └── hashing.test.js
+│   ├── FileHashUploader.js     # Early prototype: standalone file hash
+│   ├── HashGenerator.js        # Early prototype: SHA-256 text hash demo
 │   ├── supabaseClient.js       # Supabase connection
 │   └── App.js                  # React Router — /capture and /validator
 ├── .env
@@ -240,7 +273,23 @@ video-authentication-system/
 - No device authentication on the capture side — a production system would bind session IDs to verified device identities (IMEI, hardware certificate)
 - Currently simulates dash cam with a phone browser — production integration would use dash cam hardware APIs or OBD-II telemetry
 - FFmpeg.wasm conversion can be slow on large files — server-side transcoding would be more robust at scale
-- Chunk size (1MB) is fixed — adaptive chunk sizing based on file size would improve partial match accuracy
+- Fixed 1 MB chunks: a trim or insertion near the start shifts every later boundary, so a small edit can score as FAKE. Content defined chunking (boundaries chosen from the data itself, as in rsync) would keep unaffected chunks matching
+- Byte level matching cannot recognise re-encoded footage as the same content; that would need perceptual (frame level) hashing
+- Chunk matching uses set membership, so chunk order and duplicates are not checked
+- Anyone holding the public anon key can register a session; there is no device or user authentication on capture (see the first two limitations)
+- Supabase free tier projects pause after a week of inactivity, which takes the demo offline until resumed
+
+---
+
+## Tests
+
+```bash
+CI=true npm test
+```
+
+Unit tests cover every verdict branch and threshold (`verdict.test.js`), including a regression test that a session without a stored fingerprint is never reported as FAKE, and the shared hashing against a known SHA-256 value (`hashing.test.js`).
+
+An end to end Playwright test (`e2e/`) records from Chrome's fake camera and checks the whole capture to validator flow. See `e2e/README.md`.
 
 ---
 
