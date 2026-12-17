@@ -2,10 +2,55 @@ import React, { useRef, useState } from "react";
 import { FFmpeg } from "@ffmpeg/ffmpeg";
 import { fetchFile } from "@ffmpeg/util";
 import { supabase } from "../supabaseClient";
-import { v4 as uuidv4 } from "uuid";
+import { sha256Hex, chunkHashes, buildRecordingFilename } from "../lib/hashing";
 import "./Capture.css";
 
 const ffmpeg = new FFmpeg();
+let ffmpegLoaded = false;
+
+async function convertToMp4(webmBlob) {
+  if (!ffmpegLoaded) {
+    await ffmpeg.load({
+      coreURL: "https://unpkg.com/@ffmpeg/core@0.12.6/dist/ffmpeg-core.js",
+    });
+    ffmpegLoaded = true;
+  }
+
+  await ffmpeg.writeFile("input.webm", await fetchFile(webmBlob));
+  await ffmpeg.exec([
+    "-i",
+    "input.webm",
+    "-movflags",
+    "+faststart",
+    "-c:v",
+    "libx264",
+    "output.mp4",
+  ]);
+  const mp4Data = await ffmpeg.readFile("output.mp4");
+  return new Blob([mp4Data], { type: "video/mp4" });
+}
+
+// Store the fingerprint of the exact file the user will download.
+async function registerFingerprint(sessionId, mp4Blob) {
+  const finalHash = await sha256Hex(mp4Blob);
+  const chunks = await chunkHashes(mp4Blob);
+
+  const { error: sessionError } = await supabase
+    .from("video_sessions")
+    .insert({ session_id: sessionId, final_hash: finalHash });
+  if (sessionError) throw sessionError;
+
+  const { error: chunkError } = await supabase.from("video_hashes").insert(
+    chunks.map((hash, index) => ({
+      session_id: sessionId,
+      chunk_index: index,
+      hash,
+    }))
+  );
+  if (chunkError) throw chunkError;
+
+  return { finalHash, chunkCount: chunks.length };
+}
 
 export default function CameraCapture() {
   const videoRef = useRef(null);
@@ -14,20 +59,26 @@ export default function CameraCapture() {
 
   const [stream, setStream] = useState(null);
   const [recording, setRecording] = useState(false);
-  const [videoBlob, setVideoBlob] = useState(null);
-  const [sessionId] = useState(uuidv4());
-  const [ffmpegReady, setFfmpegReady] = useState(false);
+  const [processing, setProcessing] = useState(false);
+  const [mp4Blob, setMp4Blob] = useState(null);
+  const [sessionId, setSessionId] = useState(null);
+  const [status, setStatus] = useState("");
+  const [registered, setRegistered] = useState(false);
 
   // -------------------------
   // CAMERA CONTROLS
   // -------------------------
   const openCamera = async () => {
-    const s = await navigator.mediaDevices.getUserMedia({
-      video: true,
-      audio: true,
-    });
-    videoRef.current.srcObject = s;
-    setStream(s);
+    try {
+      const s = await navigator.mediaDevices.getUserMedia({
+        video: true,
+        audio: true,
+      });
+      videoRef.current.srcObject = s;
+      setStream(s);
+    } catch (err) {
+      setStatus(`Could not open camera: ${err.message}`);
+    }
   };
 
   const closeCamera = () => {
@@ -40,24 +91,41 @@ export default function CameraCapture() {
   // RECORDING
   // -------------------------
   const startRecording = () => {
+    // A new session for every recording, so two recordings never
+    // share (and overwrite) one fingerprint.
+    const id = crypto.randomUUID();
+    setSessionId(id);
+    setMp4Blob(null);
+    setRegistered(false);
+    setStatus("");
     recordedChunks.current = [];
-    const recorder = new MediaRecorder(stream, {
-      mimeType: "video/webm",
-    });
+
+    const recorder = new MediaRecorder(stream, { mimeType: "video/webm" });
 
     recorder.ondataavailable = (e) => {
       if (e.data.size > 0) recordedChunks.current.push(e.data);
     };
 
     recorder.onstop = async () => {
-      const blob = new Blob(recordedChunks.current, { type: "video/webm" });
-      setVideoBlob(blob);
+      const webm = new Blob(recordedChunks.current, { type: "video/webm" });
+      setProcessing(true);
+      try {
+        setStatus("Converting to MP4...");
+        const mp4 = await convertToMp4(webm);
+        setMp4Blob(mp4);
 
-      // Store final hash reference (already working in your system)
-      await supabase.from("video_sessions").insert({
-        session_id: sessionId,
-        final_hash: "generated_hash_here", // you already have this logic
-      });
+        setStatus("Registering fingerprint...");
+        const { chunkCount } = await registerFingerprint(id, mp4);
+        setRegistered(true);
+        setStatus(`Fingerprint registered (${chunkCount} chunks). Ready to download.`);
+      } catch (err) {
+        setStatus(
+          `Fingerprint NOT registered: ${err.message || err}. ` +
+            "This file cannot be verified later."
+        );
+      } finally {
+        setProcessing(false);
+      }
     };
 
     recorder.start();
@@ -71,36 +139,14 @@ export default function CameraCapture() {
   };
 
   // -------------------------
-  // MP4 CONVERSION + DOWNLOAD
+  // DOWNLOAD: the same bytes that were hashed
   // -------------------------
-  const downloadMP4 = async () => {
-    if (!videoBlob) return;
-
-    if (!ffmpegReady) {
-      await ffmpeg.load({
-        coreURL: "https://unpkg.com/@ffmpeg/core@0.12.6/dist/ffmpeg-core.js",
-      });
-      setFfmpegReady(true);
-    }
-
-    await ffmpeg.writeFile("input.webm", await fetchFile(videoBlob));
-    await ffmpeg.exec([
-      "-i",
-      "input.webm",
-      "-movflags",
-      "+faststart",
-      "-c:v",
-      "libx264",
-      "output.mp4",
-    ]);
-
-    const mp4Data = await ffmpeg.readFile("output.mp4");
-    const mp4Blob = new Blob([mp4Data.buffer], { type: "video/mp4" });
-
+  const downloadMP4 = () => {
+    if (!mp4Blob) return;
     const url = URL.createObjectURL(mp4Blob);
     const a = document.createElement("a");
     a.href = url;
-    a.download = `recording-${sessionId}.mp4`;
+    a.download = buildRecordingFilename(sessionId);
     a.click();
     URL.revokeObjectURL(url);
   };
@@ -114,11 +160,14 @@ export default function CameraCapture() {
           Open Camera
         </button>
 
-        <button onClick={closeCamera} disabled={!stream}>
+        <button onClick={closeCamera} disabled={!stream || recording}>
           Close Camera
         </button>
 
-        <button onClick={startRecording} disabled={!stream || recording}>
+        <button
+          onClick={startRecording}
+          disabled={!stream || recording || processing}
+        >
           Start Recording
         </button>
 
@@ -126,13 +175,17 @@ export default function CameraCapture() {
           Stop Recording
         </button>
 
-        <button onClick={downloadMP4} disabled={!videoBlob}>
+        <button onClick={downloadMP4} disabled={!mp4Blob || processing}>
           Download MP4
         </button>
       </div>
 
-      <p className="session-id">Session ID: {sessionId}</p>
+      {sessionId && <p className="session-id">Session ID: {sessionId}</p>}
+      {status && (
+        <p className={registered ? "session-id" : "session-id capture-warning"}>
+          {status}
+        </p>
+      )}
     </div>
   );
 }
-

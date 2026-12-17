@@ -1,31 +1,16 @@
 import React, { useState } from 'react';
 import { supabase } from '../supabaseClient';
+import { sha256Hex, chunkHashes, extractSessionIdFromFilename } from '../lib/hashing';
+import { computeVerdict, VERDICTS } from './verdict';
 import './Validator.css';
 
-// ---------- helpers ----------
-async function sha256(blob) {
-  const buffer = await blob.arrayBuffer();
-  const hashBuffer = await crypto.subtle.digest('SHA-256', buffer);
-  return Array.from(new Uint8Array(hashBuffer))
-    .map(b => b.toString(16).padStart(2, '0'))
-    .join('');
-}
-
-function extractSessionIdFromFilename(filename) {
-  const match = filename.match(/recording-([a-f0-9-]{36})/i);
-  return match ? match[1] : null;
-}
-
-async function sliceAndHashFile(file, sliceSize = 1024 * 1024) {
-  const hashes = [];
-  let offset = 0;
-
-  while (offset < file.size) {
-    const slice = file.slice(offset, offset + sliceSize);
-    hashes.push(await sha256(slice));
-    offset += sliceSize;
+function statusClass(verdict) {
+  if (verdict === VERDICTS.AUTHENTIC_FULL || verdict === VERDICTS.AUTHENTIC_PARTIAL) {
+    return 'status-success';
   }
-  return hashes;
+  if (verdict === VERDICTS.FAKE) return 'status-error';
+  // Suspicious, unknown session and not registered all need a human look.
+  return 'status-warning';
 }
 
 function VideoValidator() {
@@ -35,6 +20,7 @@ function VideoValidator() {
   const [result, setResult] = useState(null);
   const [confidence, setConfidence] = useState(null);
   const [error, setError] = useState('');
+  const [busy, setBusy] = useState(false);
 
   const onFileChange = (e) => {
     const f = e.target.files[0];
@@ -64,55 +50,45 @@ function VideoValidator() {
       return;
     }
 
-    // FULL MATCH
-    const uploadedHash = await sha256(file);
+    setBusy(true);
+    try {
+      const uploadedHash = await sha256Hex(file);
 
-    const { data: session } = await supabase
-      .from('video_sessions')
-      .select('final_hash')
-      .eq('session_id', sessionId)
-      .maybeSingle();
+      const { data: session, error: sessionError } = await supabase
+        .from('video_sessions')
+        .select('final_hash')
+        .eq('session_id', sessionId)
+        .maybeSingle();
+      // A failed lookup is an error, not evidence about the video.
+      if (sessionError) throw sessionError;
 
-    if (!session) {
-      setResult('UNKNOWN SESSION');
-      return;
-    }
+      let ledgerHashes = [];
+      let uploadedChunkHashes = [];
+      if (session && uploadedHash !== session.final_hash) {
+        const { data: chunks, error: chunkError } = await supabase
+          .from('video_hashes')
+          .select('hash')
+          .eq('session_id', sessionId);
+        if (chunkError) throw chunkError;
 
-    if (uploadedHash === session.final_hash) {
-      setResult('AUTHENTIC (FULL MATCH)');
-      setConfidence(100);
-      return;
-    }
+        ledgerHashes = (chunks || []).map((c) => c.hash);
+        if (ledgerHashes.length > 0) {
+          uploadedChunkHashes = await chunkHashes(file);
+        }
+      }
 
-    // PARTIAL MATCH
-    const { data: chunks } = await supabase
-      .from('video_hashes')
-      .select('hash')
-      .eq('session_id', sessionId);
-
-    if (!chunks || chunks.length === 0) {
-      setResult('FAKE');
-      return;
-    }
-
-    const ledgerSet = new Set(chunks.map(c => c.hash));
-    const sliceHashes = await sliceAndHashFile(file);
-
-    let matches = 0;
-    sliceHashes.forEach(h => {
-      if (ledgerSet.has(h)) matches++;
-    });
-
-    const ratio = matches / sliceHashes.length;
-    const percent = Math.round(ratio * 100);
-    setConfidence(percent);
-
-    if (ratio >= 0.9) {
-      setResult('AUTHENTIC (PARTIAL MATCH)');
-    } else if (ratio >= 0.4) {
-      setResult('PARTIAL MATCH');
-    } else {
-      setResult('FAKE');
+      const verdict = computeVerdict({
+        uploadedHash,
+        session,
+        ledgerHashes,
+        uploadedChunkHashes,
+      });
+      setResult(verdict.verdict);
+      setConfidence(verdict.confidence);
+    } catch (err) {
+      setError(`Could not validate: ${err.message || err}`);
+    } finally {
+      setBusy(false);
     }
   };
 
@@ -131,29 +107,24 @@ function VideoValidator() {
 
         <input type="file" accept="video/*" onChange={onFileChange} />
 
-        <button onClick={validate}>Validate</button>
+        <button onClick={validate} disabled={busy}>
+          {busy ? 'Validating...' : 'Validate'}
+        </button>
 
         <div className="status">
           {error && <div className="status-error">{error}</div>}
 
-          {result && (
-            <div
-              className={
-                result.includes('AUTHENTIC')
-                  ? 'status-success'
-                  : result.includes('PARTIAL')
-                  ? 'status-warning'
-                  : 'status-error'
-              }
-            >
-              {result}
+          {result && <div className={statusClass(result)}>{result}</div>}
+
+          {result === VERDICTS.NOT_REGISTERED && (
+            <div className="confidence">
+              This session exists but no fingerprint was stored, so the file
+              cannot be verified.
             </div>
           )}
 
           {confidence !== null && (
-            <div className="confidence">
-              Confidence: {confidence}%
-            </div>
+            <div className="confidence">Confidence: {confidence}%</div>
           )}
         </div>
       </div>

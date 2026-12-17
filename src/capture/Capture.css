@@ -100,3 +100,8 @@ button:disabled {
   word-break: break-all;
   margin-top: 8px;
 }
+
+/* ---- REGISTRATION WARNING ---- */
+.capture-warning {
+  color: #f0a500;
+}
