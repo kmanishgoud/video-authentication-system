@@ -14,7 +14,9 @@
 
 **Capture:** fixed, and verified end to end in Chrome with an automated test (`e2e/`): record, convert to MP4, register, download, validate as AUTHENTIC (FULL MATCH).
 
-**What was wrong, and how it was found.** On reviewing the code, I found that the capture app never registered a real fingerprint. When a recording stopped, it stored the placeholder text `generated_hash_here` as the final hash and stored no chunk hashes at all. The validator then behaved exactly as written: no full match, no chunks, so every genuine recording came out as **FAKE**. The hashing had been built as separate prototypes (`HashGenerator.js`, `FileHashUploader.js`) and was never wired into the final capture flow, and only the validator had been tested on its own.
+**What was wrong, and how it was found.** On reviewing the code, I found that the capture app no longer registered a real fingerprint. When a recording stopped, it stored the placeholder text `generated_hash_here` as the final hash and stored no chunk hashes at all. The validator then behaved exactly as written: no full match, no chunks, so every genuine recording came out as **FAKE**.
+
+The git history shows it was a **regression**. Until January 2026 the capture page hashed each recording and stored the hashes (the database still holds real fingerprints from then). The February rewrite that added MP4 download replaced that code with a placeholder, and nothing caught it because there were no tests. The unit tests and the end to end test added with this fix exist so that this cannot happen silently again.
 
 Fixing it surfaced two more problems:
 
