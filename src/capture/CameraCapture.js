@@ -1,23 +1,39 @@
 import React, { useRef, useState } from "react";
-import { FFmpeg } from "@ffmpeg/ffmpeg";
-import { fetchFile } from "@ffmpeg/util";
+import { fetchFile, toBlobURL } from "@ffmpeg/util";
 import { supabase } from "../supabaseClient";
 import { sha256Hex, chunkHashes, buildRecordingFilename } from "../lib/hashing";
 import "./Capture.css";
 
-const ffmpeg = new FFmpeg();
-let ffmpegLoaded = false;
+// FFmpeg engine (ESM build). Overridable for offline tests.
+const FFMPEG_CORE_BASE =
+  process.env.REACT_APP_FFMPEG_CORE_BASE ||
+  "https://unpkg.com/@ffmpeg/core@0.12.9/dist/esm";
+
+let ffmpeg = null;
+
+// The FFmpeg.wasm library is served unchanged from public/ffmpeg/ and loaded
+// at runtime. If webpack bundles it, webpack rewrites the library's
+// new Worker(...) and dynamic import() calls, and loading fails with
+// "Cannot find module". webpackIgnore keeps this import native.
+async function loadFfmpeg() {
+  if (ffmpeg) return ffmpeg;
+  const { FFmpeg } = await import(
+    /* webpackIgnore: true */ `${window.location.origin}/ffmpeg/index.js`
+  );
+  const instance = new FFmpeg();
+  await instance.load({
+    coreURL: await toBlobURL(`${FFMPEG_CORE_BASE}/ffmpeg-core.js`, "text/javascript"),
+    wasmURL: await toBlobURL(`${FFMPEG_CORE_BASE}/ffmpeg-core.wasm`, "application/wasm"),
+  });
+  ffmpeg = instance;
+  return ffmpeg;
+}
 
 async function convertToMp4(webmBlob) {
-  if (!ffmpegLoaded) {
-    await ffmpeg.load({
-      coreURL: "https://unpkg.com/@ffmpeg/core@0.12.6/dist/ffmpeg-core.js",
-    });
-    ffmpegLoaded = true;
-  }
+  const ffmpeg = await loadFfmpeg();
 
   await ffmpeg.writeFile("input.webm", await fetchFile(webmBlob));
-  await ffmpeg.exec([
+  const exitCode = await ffmpeg.exec([
     "-i",
     "input.webm",
     "-movflags",
@@ -26,6 +42,9 @@ async function convertToMp4(webmBlob) {
     "libx264",
     "output.mp4",
   ]);
+  if (exitCode !== 0) {
+    throw new Error(`MP4 conversion failed (ffmpeg exit code ${exitCode})`);
+  }
   const mp4Data = await ffmpeg.readFile("output.mp4");
   return new Blob([mp4Data], { type: "video/mp4" });
 }

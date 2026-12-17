@@ -12,7 +12,7 @@
 
 **Validator:** working. Hashing, 1 MB chunking and the verdict engine are covered by unit tests.
 
-**Capture:** fixed on this branch, end to end check on the live demo pending.
+**Capture:** fixed, and verified end to end in Chrome with an automated test (`e2e/`): record, convert to MP4, register, download, validate as AUTHENTIC (FULL MATCH).
 
 **What was wrong, and how it was found.** On reviewing the code, I found that the capture app never registered a real fingerprint. When a recording stopped, it stored the placeholder text `generated_hash_here` as the final hash and stored no chunk hashes at all. The validator then behaved exactly as written: no full match, no chunks, so every genuine recording came out as **FAKE**. The hashing had been built as separate prototypes (`HashGenerator.js`, `FileHashUploader.js`) and was never wired into the final capture flow, and only the validator had been tested on its own.
 
@@ -20,6 +20,7 @@ Fixing it surfaced two more problems:
 
 1. **Hashing the wrong file.** Even real hashing at stop time would have fingerprinted the WebM recording, while the user downloads a different MP4 produced afterwards. The capture app now converts once, hashes that exact MP4 and downloads the same bytes.
 2. **Missing evidence reported as fraud.** A session with no stored fingerprint was judged FAKE. "We cannot verify this file" and "this file was tampered with" are different conclusions, so this case now returns its own verdict, **NOT REGISTERED**.
+3. **MP4 conversion never loaded.** The first end to end run failed with "Cannot find module ...ffmpeg-core.js". The engine was requested from a path that does not exist in that version, and webpack was rewriting FFmpeg.wasm's worker and dynamic imports so they could not load. The library is now served unbundled from `public/ffmpeg/` and loaded at runtime (see the README there), which also removed the build warnings.
 
 ---
 
@@ -282,6 +283,8 @@ CI=true npm test
 ```
 
 Unit tests cover every verdict branch and threshold (`verdict.test.js`), including a regression test that a session without a stored fingerprint is never reported as FAKE, and the shared hashing against a known SHA-256 value (`hashing.test.js`).
+
+An end to end Playwright test (`e2e/`) records from Chrome's fake camera and checks the whole capture to validator flow. See `e2e/README.md`.
 
 ---
 
