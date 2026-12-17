@@ -177,6 +177,8 @@ This means the claimant does not need to manually provide a session ID — it tr
 
 ## Database Schema (Supabase)
 
+Create both tables, constraints and row level security policies by running `supabase/schema.sql` in the Supabase SQL Editor. The anon key may only insert and read: updates and deletes are refused, so a stored fingerprint cannot be rewritten from the browser.
+
 **`video_sessions`** — stores the full-file hash per session
 | Column | Type | Description |
 |--------|------|-------------|
@@ -272,7 +274,8 @@ video-authentication-system/
 - Fixed 1 MB chunks: a trim or insertion near the start shifts every later boundary, so a small edit can score as FAKE. Content defined chunking (boundaries chosen from the data itself, as in rsync) would keep unaffected chunks matching
 - Byte level matching cannot recognise re-encoded footage as the same content; that would need perceptual (frame level) hashing
 - Chunk matching uses set membership, so chunk order and duplicates are not checked
-- Supabase writes use the public anon key; row level security policies should restrict them to inserts only
+- Anyone holding the public anon key can register a session; there is no device or user authentication on capture (see the first two limitations)
+- Supabase free tier projects pause after a week of inactivity, which takes the demo offline until resumed
 
 ---
 
