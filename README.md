@@ -230,9 +230,8 @@ git clone https://github.com/kmanishgoud/video-authentication-system.git
 cd video-authentication-system
 npm install
 
-# Create .env with your Supabase credentials
-echo "REACT_APP_SUPABASE_URL=your_supabase_url" > .env
-echo "REACT_APP_SUPABASE_ANON_KEY=your_supabase_anon_key" >> .env
+# Copy the template, then fill in your Supabase URL and anon key
+cp .env.example .env
 
 npm start
 ```
@@ -260,7 +259,7 @@ video-authentication-system/
 │   ├── HashGenerator.js        # Early prototype: SHA-256 text hash demo
 │   ├── supabaseClient.js       # Supabase connection
 │   └── App.js                  # React Router — /capture and /validator
-├── .env
+├── .env.example
 ├── package.json
 └── README.md
 ```
